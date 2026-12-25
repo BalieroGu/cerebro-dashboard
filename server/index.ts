@@ -123,8 +123,14 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, pa
   if (req.method === 'POST' && pathname === '/api/mac-foco') {
     const { on } = await readJson<{ on: boolean }>(req);
     const name = on ? 'Cérebro Foco On' : 'Cérebro Foco Off';
-    execFile('shortcuts', ['run', name], { timeout: 15_000 }, (err) => {
-      if (err) return sendJson(res, 404, { error: `Atalho "${name}" não encontrado no app Atalhos` });
+    execFile('shortcuts', ['run', name], { timeout: 15_000 }, (err, _out, stderr) => {
+      if (err) {
+        const detail = err.killed
+          ? 'não terminou em 15 s (ele pede alguma confirmação? abra o atalho e deixe a ação sem "Perguntar")'
+          : (stderr || err.message).trim().split('\n').pop();
+        console.error(`[mac-foco] ${name}: ${detail}`);
+        return sendJson(res, 502, { error: `O atalho "${name}" falhou: ${detail}` });
+      }
       sendJson(res, 200, { ok: true });
     });
     return;

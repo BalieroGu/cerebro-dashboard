@@ -130,7 +130,8 @@ export function FocusProvider({ children, onToggle, notify, onState, state }: Pr
       const res = await post('/api/mac-foco', { on });
       if (!res.ok && !dndWarned.current) {
         dndWarned.current = true;
-        notify('Para silenciar o Mac, crie no app Atalhos dois atalhos: "Cérebro Foco On" (Definir Foco → Não Perturbe, ativar) e "Cérebro Foco Off" (desativar).');
+        const { error } = await res.json().catch(() => ({ error: '' }));
+        notify(error || 'Para silenciar o Mac, crie no app Atalhos dois atalhos: "Cérebro Foco On" (Definir Foco → Não Perturbe, ativar) e "Cérebro Foco Off" (desativar).', 'error');
       }
     } catch { /* server offline: nothing to silence */ }
   }, [notify]);

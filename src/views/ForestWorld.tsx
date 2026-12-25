@@ -226,7 +226,10 @@ export function ForestWorld({ state }: { state: VaultState }) {
   const lastBurn = focus.burns[focus.burns.length - 1];
   const alive = world.trees.filter((t) => t.kind === 'arvore' && !t.burned).length;
   const charred = world.trees.filter((t) => t.burned).length;
-  const fireSize = focus.streak > 0 ? Math.min(0.75 + focus.streak * 0.14, 4) : 0;
+  // "?demo" in the URL shows a showcase button that burns the forest on screen only (no file changes).
+  const demo = useMemo(() => new URLSearchParams(location.search).has('demo'), []);
+  const [demoOut, setDemoOut] = useState(false);
+  const fireSize = !demoOut && focus.streak > 0 ? Math.min(0.75 + focus.streak * 0.14, 4) : 0;
 
   // ---- camera presets ----
   // Home angle (framed by hand by the user): low, cinematic tilt, month turned ~42°.
@@ -272,6 +275,22 @@ export function ForestWorld({ state }: { state: VaultState }) {
       setBurnMsg({ date: lastBurn!, count: victims.length });
       localStorage.setItem(SEEN_BURN, lastBurn!);
     }, 5600);
+  }
+
+  /** Showcase: the fire escapes right now. Visual only, a reload brings the forest back. */
+  function demoBurn() {
+    audio();
+    const victims = world.trees.filter((t) => !t.burned);
+    if (!victims.length) return;
+    victims.forEach((t) => { t.burned = true; });
+    const far = Math.max(...victims.map((t) => Math.hypot(t.x - world.fire.x, t.z - world.fire.z)), 1);
+    const delay = new Map(victims.map((t) => [t, (Math.hypot(t.x - world.fire.x, t.z - world.fire.z) / far) * 3600 + rand(t.seed + 9) * 400]));
+    const now = performance.now() + 900;
+    burnAnim.current = { start: now, delay, until: now + 4000 + 1200 };
+    go(fitAll());
+    setTimeout(() => { try { fireSound(5.5); } catch { /* no audio */ } }, 700);
+    setTimeout(() => setDemoOut(true), 1600); // the campfire is what escaped
+    setTimeout(() => setBurnMsg({ date: state.today, count: victims.length }), 5600);
   }
 
   // ---- night ambience: crickets chirping, or (test) the cricket band playing a song ----
@@ -673,6 +692,7 @@ export function ForestWorld({ state }: { state: VaultState }) {
       )}
 
       <div className="fw-controls">
+        {demo && <button className="fw-wide fw-demo" onClick={demoBurn} title="Showcase: só na tela, recarregue para voltar">🔥 queimar tudo</button>}
         <button onClick={() => { const c = { ...(goal.current ?? cam.current!) }; go({ ...c, d: Math.max(c.d / 1.5, 3.5) }); }} title="Aproximar">＋</button>
         <button onClick={() => { const c = { ...(goal.current ?? cam.current!) }; go({ ...c, d: c.d * 1.5 }); }} title="Afastar">－</button>
         <button onClick={() => { const c = { ...(goal.current ?? cam.current!) }; go({ ...c, yaw: c.yaw - Math.PI / 4 }); }} title="Girar">⟲</button>
