@@ -1,9 +1,11 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import type { FocusSession, Step, VaultState } from '../../shared/types.ts';
+import type { FocusSession, Goal, Step, VaultState } from '../../shared/types.ts';
 import { Countdown } from './Countdown.tsx';
 import { FocusScreen } from './FocusScreen.tsx';
 import { audio, brownNoise, setNoiseVolume, sfx } from './sound.ts';
 import { StartDialog } from './StartDialog.tsx';
+import { QueuePicker } from './QueuePicker.tsx';
+import { candidates, planSession, type SessionDone } from './session.ts';
 
 export type FocusTask = { id: string; label: string; goal: string; color: string; minutes: number; step?: Step };
 export type Mode = 'livre' | 'p25' | 'p50';
@@ -26,8 +28,18 @@ export type Active = FocusTask & {
   sessionTotal: number; // focus ms in this whole session (for display)
   sessionStart: string; // HH:MM, for the log
   estimateRung: boolean;
-  planted: number; // trees planted in this session (pomodoro)
+  planted: number; // trees planted in this session (pomodoro; free mode: those already logged)
+  // Multi-task session ("get ahead"): the first task's remaining estimate is the budget,
+  // later tasks queue inside it and never push the session past it.
+  budget?: number; // focus ms this session may use
+  queue?: FocusTask[]; // tasks to do next, in order
+  done?: SessionDone[]; // tasks already finished or left in this session
+  segStart?: number; // sessionTotal when the current task started
+  concluded?: boolean; // the current task was concluded and the picker is open
+  budgetRung?: boolean;
 };
+
+const MIN = 60_000;
 
 type Store = { elapsed: Record<string, { ms: number; at: number }>; active: Active | null; prefs: Prefs };
 const KEY = 'cerebro.timer';
@@ -85,15 +97,21 @@ type Props = {
   notify: (text: string, tone?: 'error') => void;
   onState: (s: VaultState) => void;
   state: VaultState; // to show the goal's shortcuts on the focus screen
+  onOpenGoal?: (goal: Goal) => void; // opens the goal drawer over the focus screen
 };
 
-export function FocusProvider({ children, onToggle, notify, onState, state }: Props) {
+export function FocusProvider({ children, onToggle, notify, onState, state, onOpenGoal }: Props) {
   const [store, setStore] = useState<Store>(load);
   const [dialog, setDialog] = useState<FocusTask | null>(null);
   const [countdown, setCountdown] = useState<{ task: FocusTask; prefs: Prefs } | null>(null);
+  // A reload while choosing (task concluded, clock waiting) reopens the picker.
+  const [picker, setPicker] = useState<null | 'concluir' | 'add'>(() => (store.active?.concluded ? 'concluir' : null));
   const storeRef = useRef(store);
   storeRef.current = store;
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const dndWarned = useRef(false);
+  const elapsedRef = useRef<(id: string) => number>(() => 0);
 
   const save = useCallback((next: Store) => {
     storeRef.current = next;
@@ -152,6 +170,12 @@ export function FocusProvider({ children, onToggle, notify, onState, state }: Pr
       if (!a || a.runningSince == null) return;
       const len = phaseLength(a);
       const inPhase = a.phaseDone + runningMs(a, now);
+      const multi = !!(a.queue?.length || a.done?.length);
+      if (multi && !a.budgetRung && a.budget != null && a.sessionTotal + (a.phase === 'foco' ? runningMs(a, now) : 0) >= a.budget) {
+        sfx.chime();
+        save({ ...s, active: { ...a, budgetRung: true } });
+        return;
+      }
 
       if (a.mode === 'livre') {
         const total = (s.elapsed[a.id]?.ms ?? 0) + runningMs(a, now);
@@ -191,12 +215,18 @@ export function FocusProvider({ children, onToggle, notify, onState, state }: Pr
     setDialog(task);
   }, []);
 
-  const finish = useCallback(async (kind: 'parar' | 'murchar' | 'concluir') => {
-    const now = Date.now();
-    const s = commit(storeRef.current, now);
+  /** The vault may have changed since the task was queued: use the step as it is now. */
+  const freshStep = useCallback((st?: Step) => {
+    if (!st) return st;
+    const v = stateRef.current;
+    return [...v.goals.flatMap((g) => g.steps), ...v.reminders].find((x) => x.id === st.id) ?? st;
+  }, []);
+
+  /** Logs what is left of the session and leaves the immersive mode. */
+  const endSession = useCallback(async (s: Store, kind: 'parar' | 'murchar' | 'concluir') => {
     const a = s.active;
     if (!a) return;
-    const min = a.sessionFocus / 60_000;
+    const min = a.sessionFocus / MIN;
     if (a.mode === 'livre') {
       await logSession(a, min, min >= TREE_MIN ? 'arvore' : 'livre');
     } else if (a.phase === 'foco') {
@@ -204,10 +234,88 @@ export function FocusProvider({ children, onToggle, notify, onState, state }: Pr
       const result = kind === 'murchar' ? 'murcha' : kind === 'concluir' && min >= 10 ? 'arvore' : 'livre';
       await logSession(a, min, result);
     }
+    setPicker(null);
     save({ ...s, active: null });
     exitImmersion(s.prefs);
-    if (kind === 'concluir' && a.step && !a.step.done) await onToggle(a.step);
-  }, [commit, exitImmersion, logSession, onToggle, save]);
+  }, [exitImmersion, logSession, save]);
+
+  /** Moves the session to the next queued task (the current one was concluded or skipped). */
+  const advance = useCallback((s: Store, now: number) => {
+    const a = s.active;
+    if (!a?.queue?.length) return;
+    const [next, ...rest] = a.queue;
+    let { sessionFocus, planted } = a;
+    if (a.mode === 'livre') {
+      // Free mode logs per task: whole 25-min trees go to this task, the remainder keeps growing.
+      const whole = Math.floor(sessionFocus / (TREE_MIN * MIN)) * TREE_MIN;
+      if (whole > 0) {
+        void logSession(a, whole, 'arvore');
+        sessionFocus -= whole * MIN;
+        planted += whole / TREE_MIN;
+      }
+    }
+    const done: SessionDone[] = [...(a.done ?? []), { id: a.id, label: a.label, goal: a.goal, color: a.color, ms: a.sessionTotal - (a.segStart ?? 0), concluded: !!a.concluded }];
+    const resume = a.runningSince == null && a.phase !== 'espera';
+    sfx.go();
+    setPicker(null);
+    save({
+      ...s,
+      active: {
+        ...a, id: next.id, label: next.label, goal: next.goal, color: next.color, minutes: next.minutes, step: next.step,
+        queue: rest, done, segStart: a.sessionTotal, sessionFocus, planted, estimateRung: false, concluded: false,
+        runningSince: resume ? now : a.runningSince,
+      },
+    });
+  }, [logSession, save]);
+
+  // Tasks skipped with "Próxima →" are still pending, so they can be picked again.
+  const excluded = (a: Active) => new Set([a.id, ...(a.queue ?? []).map((t) => t.id), ...(a.done ?? []).filter((d) => d.concluded).map((d) => d.id)]);
+
+  const finish = useCallback(async (kind: 'parar' | 'murchar' | 'concluir') => {
+    const a0 = storeRef.current.active;
+    if (!a0) return;
+    if (kind !== 'concluir') return endSession(commit(storeRef.current, Date.now()), kind);
+
+    const st = freshStep(a0.step);
+    if (st && !st.done && !a0.concluded) await onToggle(st);
+    const now = Date.now();
+    const s = commit(storeRef.current, now);
+    const a = s.active;
+    if (!a) return;
+    const concluded: Store = { ...s, active: { ...a, concluded: true } };
+    if (a.queue?.length) return advance(concluded, now);
+
+    // Time left in the session and something to do: offer to get ahead instead of leaving.
+    const left = (a.budget ?? a.minutes * MIN) - a.sessionTotal;
+    const hasMore = candidates(stateRef.current, a.goal, excluded(a)).length > 0;
+    if (left >= 5 * MIN && hasMore) {
+      save({ ...concluded, active: { ...concluded.active!, runningSince: null } }); // the clock waits while choosing
+      setPicker('concluir');
+      return;
+    }
+    return endSession(concluded, 'concluir');
+  }, [advance, commit, endSession, freshStep, onToggle, save]);
+
+  const confirmPicker = useCallback((tasks: FocusTask[]) => {
+    const now = Date.now();
+    const s = commit(storeRef.current, now);
+    const a = s.active;
+    if (!a) return;
+    const queued: Store = { ...s, active: { ...a, queue: [...(a.queue ?? []), ...tasks], budgetRung: false } };
+    if (picker === 'concluir') advance(queued, now);
+    else { save(queued); setPicker(null); }
+  }, [advance, commit, picker, save]);
+
+  const closePicker = useCallback(() => {
+    if (picker === 'concluir') void endSession(commit(storeRef.current, Date.now()), 'concluir');
+    else setPicker(null);
+  }, [commit, endSession, picker]);
+
+  /** "Próxima →": leave the current task pending (its time is saved) and start the next one. */
+  const skipToNext = useCallback(() => {
+    const now = Date.now();
+    advance(commit(storeRef.current, now), now);
+  }, [advance, commit]);
 
   const begin = useCallback((task: FocusTask, prefs: Prefs) => {
     setDialog(null);
@@ -230,6 +338,7 @@ export function FocusProvider({ children, onToggle, notify, onState, state }: Pr
       active: {
         ...task, mode: prefs.mode, phase: 'foco', phaseDone: 0, runningSince: Date.now(), cycle: 0,
         sessionFocus: 0, sessionTotal: 0, sessionStart: time, estimateRung: false, planted: 0,
+        budget: Math.max(0, task.minutes * MIN - elapsedRef.current(task.id)), queue: [], done: [], segStart: 0,
       },
     });
     setCountdown(null);
@@ -287,6 +396,10 @@ export function FocusProvider({ children, onToggle, notify, onState, state }: Pr
     const a = s.active;
     return a?.id === taskId && a.phase === 'foco' ? base + runningMs(a, now) : base;
   }, []);
+  elapsedRef.current = elapsed;
+
+  const active = store.active;
+  const pickerPlan = active && picker ? planSession(active, active.sessionTotal, (id) => elapsed(id)) : null;
 
   return (
     <FocusCtx.Provider value={{ active: store.active, elapsed, requestStart, resetTask }}>
@@ -305,6 +418,10 @@ export function FocusProvider({ children, onToggle, notify, onState, state }: Pr
       {countdown && <Countdown task={countdown.task} mode={countdown.prefs.mode} onDone={onCountdownDone} />}
       {store.active && !countdown && (
         <FocusScreen
+          key={store.active.id}
+          elapsedOf={elapsed}
+          onAddTasks={() => setPicker('add')}
+          onSkip={skipToNext}
           active={store.active}
           goal={state.goals.find((g) => g.name === store.active!.goal)}
           vault={state.vaultName}
@@ -312,12 +429,25 @@ export function FocusProvider({ children, onToggle, notify, onState, state }: Pr
           taskElapsed={(now) => elapsed(store.active!.id, now)}
           noise={store.prefs.noise}
           onNoise={setNoise}
+          onOpenGoal={onOpenGoal}
           noiseVolume={store.prefs.noiseVolume}
           onNoiseVolume={changeNoiseVolume}
           onPause={pause}
           onResume={resume}
           onSkipBreak={skipBreak}
           onFinish={finish}
+        />
+      )}
+      {active && pickerPlan && (
+        <QueuePicker
+          groups={candidates(state, active.goal, excluded(active))}
+          left={picker === 'concluir' ? pickerPlan.left : pickerPlan.free}
+          budget={pickerPlan.budget}
+          elapsedOf={elapsed}
+          today={state.today}
+          afterConclude={picker === 'concluir'}
+          onConfirm={confirmPicker}
+          onClose={closePicker}
         />
       )}
     </FocusCtx.Provider>

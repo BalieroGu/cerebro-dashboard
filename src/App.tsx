@@ -66,7 +66,7 @@ export function App() {
   const openGoalObj = state.goals.find((g) => g.id === openGoalId);
 
   return (
-    <FocusProvider onToggle={onToggle} notify={pushToast} onState={replace} state={state}>
+    <FocusProvider onToggle={onToggle} notify={pushToast} onState={replace} state={state} onOpenGoal={openGoal}>
     <div className="app">
       <nav className="topbar">
         <div className="brand">🧠 cérebro</div>

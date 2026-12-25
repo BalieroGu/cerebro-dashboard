@@ -4,6 +4,7 @@ import { Inline } from '../components/Inline.tsx';
 import { Shortcuts } from '../components/Shortcuts.tsx';
 import { type Active, phaseLength, POMODORO, runningMs, TREE_MIN } from './FocusContext.tsx';
 import { sfx } from './sound.ts';
+import { planSession } from './session.ts';
 import { Tree } from './Tree.tsx';
 
 type Props = {
@@ -14,12 +15,16 @@ type Props = {
   taskElapsed: (now: number) => number;
   noise: boolean;
   onNoise: (on: boolean) => void;
+  onOpenGoal?: (goal: Goal) => void;
   noiseVolume: number;
   onNoiseVolume: (v: number) => void;
   onPause: () => void;
   onResume: () => void;
   onSkipBreak: () => void;
   onFinish: (kind: 'parar' | 'murchar' | 'concluir') => Promise<void>;
+  elapsedOf: (taskId: string, now?: number) => number; // any task's timed ms, live for the running one
+  onAddTasks: () => void; // open the "get ahead" picker
+  onSkip: () => void; // next queued task, leaving this one pending
 };
 
 const HOLD_MS = 1400;
@@ -39,7 +44,7 @@ const words = (ms: number) => {
 };
 
 /** The whole site freezes behind this: only the task, its timer and a growing tree. */
-export function FocusScreen({ active: a, goal, vault, onError, taskElapsed, noise, onNoise, noiseVolume, onNoiseVolume, onPause, onResume, onSkipBreak, onFinish }: Props) {
+export function FocusScreen({ active: a, goal, vault, onError, taskElapsed, noise, onNoise, onOpenGoal, noiseVolume, onNoiseVolume, onPause, onResume, onSkipBreak, onFinish, elapsedOf, onAddTasks, onSkip }: Props) {
   const [now, setNow] = useState(Date.now);
   const [ending, setEnding] = useState<null | 'murchar' | 'concluir'>(null);
   const [holding, setHolding] = useState(false);
@@ -82,7 +87,7 @@ export function FocusScreen({ active: a, goal, vault, onError, taskElapsed, nois
     if (prevTrees.current != null && freeTrees > prevTrees.current) sfx.plant();
     prevTrees.current = freeTrees;
   }, [freeTrees, pomodoro]);
-  const trees = pomodoro ? a.planted : freeTrees;
+  const trees = a.planted + (pomodoro ? 0 : freeTrees);
 
   let big: string;
   let ring: number;
@@ -102,9 +107,14 @@ export function FocusScreen({ active: a, goal, vault, onError, taskElapsed, nois
   }
   if (ending === 'concluir') tree = 1;
   const over = taskMs - estimate;
+  const plan = planSession(a, sessionTotal, (id) => elapsedOf(id, now));
+  const multi = !!(a.queue?.length || a.done?.length);
   const sub = over > 0
     ? `+${words(over)} além da estimativa de ${words(estimate)}`
-    : `faltam ${words(estimate - taskMs)} de ${words(estimate)} nesta tarefa`;
+    : multi && plan.current.alloc < plan.current.need - 60_000
+      ? `restam ${words(plan.current.alloc)} da sessão para esta tarefa (de ${words(plan.current.need)} que faltam)`
+      : `faltam ${words(estimate - taskMs)} de ${words(estimate)} nesta tarefa`;
+  const curSpent = sessionTotal - (a.segStart ?? 0);
 
   // Tab title follows the timer, so it's visible from other windows too.
   useEffect(() => {
@@ -139,10 +149,15 @@ export function FocusScreen({ active: a, goal, vault, onError, taskElapsed, nois
     setTimeout(() => void onFinish('concluir'), 1800);
   }
 
+  const liveSteps = goal?.steps.filter((st) => !st.cancelled) ?? [];
+  const goalTotal = liveSteps.length;
+  const goalDone = liveSteps.filter((st) => st.done).length;
+
   // Keyboard: space pauses/resumes.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || ending) return;
+      // The goal drawer may be open on top: its own controls get the key, not the timer.
+      if (e.code !== 'Space' || ending || document.querySelector('.drawer-backdrop')) return;
       e.preventDefault();
       if (running) onPause(); else onResume();
     };
@@ -152,7 +167,7 @@ export function FocusScreen({ active: a, goal, vault, onError, taskElapsed, nois
 
   return (
     <div
-      className={`fx-screen ph-${a.phase} ${running ? 'is-running' : 'is-paused'} ${ending ? `is-${ending}` : ''}`}
+      className={`fx-screen ph-${a.phase} ${running ? 'is-running' : 'is-paused'} ${ending ? `is-${ending}` : ''} ${multi ? 'is-multi' : ''}`}
       style={{ ['--goal' as string]: a.color }}
     >
       <div className="fx-aurora"><i /><i /><i /></div>
@@ -205,10 +220,59 @@ export function FocusScreen({ active: a, goal, vault, onError, taskElapsed, nois
         <p className="fx-sub">{ending === 'murchar' ? 'A árvore murchou. Tudo bem: a próxima cresce.' : ending === 'concluir' ? 'Tarefa concluída ✓' : sub}</p>
 
         <div className="fx-task">
-          <span className="fx-eyebrow"><span className="dot" style={{ background: a.color }} />{a.goal}</span>
+          {goal && onOpenGoal ? (
+            <button
+              type="button" className="fx-goal-pill" onClick={() => onOpenGoal(goal)}
+              style={{ '--g': a.color } as CSSProperties} title="Abrir o painel da meta"
+            >
+              <span className="fx-goal-dot" />
+              <span className="fx-goal-name">{a.goal}</span>
+              <span className="fx-goal-count">{goalDone}/{goalTotal}</span>
+              <span className="fx-goal-open" aria-hidden>→</span>
+            </button>
+          ) : (
+            <span className="fx-eyebrow"><span className="dot" style={{ background: a.color }} />{a.goal}</span>
+          )}
           <h1><Inline text={a.label} /></h1>
-          {goal && <div className="fx-shortcuts"><Shortcuts goal={goal} vault={vault} onError={onError} compact /></div>}
+          {goal && (
+            <div className="fx-shortcuts">
+              <Shortcuts goal={goal} vault={vault} onError={onError} compact />
+            </div>
+          )}
         </div>
+
+        {multi && (
+          <div className="fx-queue" aria-label="Fila desta sessão">
+            <div className="fx-queue-head">
+              <span>Sessão · {plan.left > 0 ? `faltam ${words(plan.left)} de ${words(plan.budget)}` : `tempo de ${words(plan.budget)} esgotado`}</span>
+              {!ending && <button type="button" className="fx-queue-add" onClick={onAddTasks} disabled={plan.free <= 0} title={plan.free > 0 ? 'Adicionar tarefas no tempo livre' : 'Não sobrou tempo livre na sessão'}>+ tarefas</button>}
+            </div>
+            <div className="fx-queue-bar">
+              {(a.done ?? []).map((d) => (
+                <span key={d.id} className="is-done" style={{ flex: Math.max(d.ms, 1), ['--c' as string]: d.color }} title={`${d.concluded ? '✓' : '↷'} ${d.label}`} />
+              ))}
+              <span className="is-current" style={{ flex: Math.max(curSpent + plan.current.alloc, 1), ['--c' as string]: a.color }}>
+                <i style={{ width: `${(curSpent / Math.max(curSpent + plan.current.alloc, 1)) * 100}%` }} />
+              </span>
+              {plan.queue.filter((q) => q.alloc > 0).map((q) => (
+                <span key={q.task.id} className="is-next" style={{ flex: q.alloc, ['--c' as string]: q.task.color }} title={q.task.label} />
+              ))}
+              {plan.free > 0 && <span className="is-free" style={{ flex: plan.free }} />}
+            </div>
+            <ol className="fx-queue-list">
+              {(a.done ?? []).map((d) => (
+                <li key={d.id} className="is-done" style={{ ['--c' as string]: d.color }}><b>{d.concluded ? '✓' : '↷'}</b><span><Inline text={d.label} /></span><em>{words(d.ms)}</em></li>
+              ))}
+              <li className="is-current" style={{ ['--c' as string]: a.color }}><b>●</b><span>agora</span><em>{words(plan.current.alloc)}</em></li>
+              {plan.queue.map((q, i) => (
+                <li key={q.task.id} className={q.alloc === 0 ? 'is-out' : 'is-next'} style={{ ['--c' as string]: q.task.color }}>
+                  <b>{i + 1}</b><span><Inline text={q.task.label} /></span>
+                  <em>{q.alloc === 0 ? 'sem tempo' : q.alloc < q.need - 60_000 ? `${words(q.alloc)} (parcial)` : words(q.alloc)}</em>
+                </li>
+              ))}
+            </ol>
+          </div>
+        )}
 
         {trees > 0 && (
           <div className="fx-grove" aria-label={`${trees} árvores nesta sessão`}>
@@ -226,7 +290,8 @@ export function FocusScreen({ active: a, goal, vault, onError, taskElapsed, nois
           <button className="fx-btn is-primary" onClick={onResume}>▶ Retomar</button>
         )}
         {a.phase === 'pausa' && <button className="fx-btn" onClick={onSkipBreak}>Pular pausa</button>}
-        {a.step && !a.step.done && <button className="fx-btn is-done" onClick={conclude} disabled={!!ending}>✓ Concluir tarefa</button>}
+        {a.step && !a.step.done && !a.concluded && <button className="fx-btn is-done" onClick={conclude} disabled={!!ending}>✓ Concluir tarefa</button>}
+        {!!a.queue?.length && !ending && <button className="fx-btn" onClick={onSkip} title="A tarefa atual fica pendente, com o tempo salvo">Próxima →</button>}
         <button
           className={`fx-btn is-hold ${holding ? 'is-holding' : ''}`}
           onPointerDown={holdStart} onPointerUp={holdEnd} onPointerLeave={holdEnd}
@@ -236,7 +301,9 @@ export function FocusScreen({ active: a, goal, vault, onError, taskElapsed, nois
           <span>{midPomodoro ? 'Segure para desistir (a árvore murcha)' : 'Segure para sair'}</span>
         </button>
       </footer>
-      <p className="fx-hint">espaço pausa · o tempo fica salvo na tarefa</p>
+      <p className="fx-hint">
+        espaço pausa · o tempo fica salvo na tarefa
+      </p>
     </div>
   );
 }
