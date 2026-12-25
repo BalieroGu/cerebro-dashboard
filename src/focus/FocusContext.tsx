@@ -2,12 +2,12 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import type { FocusSession, Step, VaultState } from '../../shared/types.ts';
 import { Countdown } from './Countdown.tsx';
 import { FocusScreen } from './FocusScreen.tsx';
-import { audio, brownNoise, sfx } from './sound.ts';
+import { audio, brownNoise, setNoiseVolume, sfx } from './sound.ts';
 import { StartDialog } from './StartDialog.tsx';
 
 export type FocusTask = { id: string; label: string; goal: string; color: string; minutes: number; step?: Step };
 export type Mode = 'livre' | 'p25' | 'p50';
-export type Prefs = { mode: Mode; dnd: boolean; noise: boolean; fullscreen: boolean };
+export type Prefs = { mode: Mode; dnd: boolean; noise: boolean; noiseVolume: number; fullscreen: boolean };
 export type Phase = 'foco' | 'pausa' | 'espera'; // espera = break is over, waiting for the next pomodoro
 
 export const POMODORO = {
@@ -32,7 +32,7 @@ export type Active = FocusTask & {
 type Store = { elapsed: Record<string, { ms: number; at: number }>; active: Active | null; prefs: Prefs };
 const KEY = 'cerebro.timer';
 const KEEP_DAYS = 21;
-const DEFAULT_PREFS: Prefs = { mode: 'p25', dnd: false, noise: false, fullscreen: true };
+const DEFAULT_PREFS: Prefs = { mode: 'p25', dnd: false, noise: false, noiseVolume: 0.5, fullscreen: true };
 
 function load(): Store {
   try {
@@ -261,10 +261,17 @@ export function FocusProvider({ children, onToggle, notify, onState, state }: Pr
     save({ ...storeRef.current, prefs: { ...storeRef.current.prefs, noise: on } });
   }, [save]);
 
+  const changeNoiseVolume = useCallback((v: number) => {
+    setNoiseVolume(v);
+    save({ ...storeRef.current, prefs: { ...storeRef.current.prefs, noiseVolume: v } });
+  }, [save]);
+
   const resetTask = useCallback((taskId: string) => {
     const { [taskId]: _, ...rest } = storeRef.current.elapsed;
     save({ ...storeRef.current, elapsed: rest });
   }, [save]);
+
+  useEffect(() => setNoiseVolume(store.prefs.noiseVolume), []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A reload mid-session: resume the ambient sound (needs a click, so only after the first one).
   useEffect(() => {
@@ -305,6 +312,8 @@ export function FocusProvider({ children, onToggle, notify, onState, state }: Pr
           taskElapsed={(now) => elapsed(store.active!.id, now)}
           noise={store.prefs.noise}
           onNoise={setNoise}
+          noiseVolume={store.prefs.noiseVolume}
+          onNoiseVolume={changeNoiseVolume}
           onPause={pause}
           onResume={resume}
           onSkipBreak={skipBreak}

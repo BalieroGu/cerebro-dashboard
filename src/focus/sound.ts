@@ -76,6 +76,15 @@ export const sfx = {
 
 // Brown noise for deep focus (looping 4s buffer, low-passed random walk).
 let noise: { src: AudioBufferSourceNode; gain: GainNode } | null = null;
+let noiseLevel = 0.5; // 0..1, user-facing volume
+
+/** Perceptual curve: the slider feels even, and 0.5 keeps the old default loudness. */
+const noiseGain = (level: number) => 0.9 * Math.pow(level, 1.5);
+
+export function setNoiseVolume(level: number): void {
+  noiseLevel = Math.min(1, Math.max(0, level));
+  if (noise) noise.gain.gain.setTargetAtTime(noiseGain(noiseLevel), audio().currentTime, 0.08);
+}
 
 export function brownNoise(on: boolean): void {
   if (!on) {
@@ -102,7 +111,7 @@ export function brownNoise(on: boolean): void {
   src.loop = true;
   const gain = a.createGain();
   gain.gain.value = 0;
-  gain.gain.setTargetAtTime(0.35, a.currentTime, 1.2);
+  gain.gain.setTargetAtTime(noiseGain(noiseLevel), a.currentTime, 1.2);
   src.connect(gain).connect(a.destination);
   src.start();
   noise = { src, gain };

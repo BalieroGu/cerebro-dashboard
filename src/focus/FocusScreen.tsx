@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { type CSSProperties, useEffect, useMemo, useRef, useState } from 'react';
 import type { Goal } from '../../shared/types.ts';
 import { Inline } from '../components/Inline.tsx';
 import { Shortcuts } from '../components/Shortcuts.tsx';
@@ -14,6 +14,8 @@ type Props = {
   taskElapsed: (now: number) => number;
   noise: boolean;
   onNoise: (on: boolean) => void;
+  noiseVolume: number;
+  onNoiseVolume: (v: number) => void;
   onPause: () => void;
   onResume: () => void;
   onSkipBreak: () => void;
@@ -37,7 +39,7 @@ const words = (ms: number) => {
 };
 
 /** The whole site freezes behind this: only the task, its timer and a growing tree. */
-export function FocusScreen({ active: a, goal, vault, onError, taskElapsed, noise, onNoise, onPause, onResume, onSkipBreak, onFinish }: Props) {
+export function FocusScreen({ active: a, goal, vault, onError, taskElapsed, noise, onNoise, noiseVolume, onNoiseVolume, onPause, onResume, onSkipBreak, onFinish }: Props) {
   const [now, setNow] = useState(Date.now);
   const [ending, setEnding] = useState<null | 'murchar' | 'concluir'>(null);
   const [holding, setHolding] = useState(false);
@@ -167,9 +169,21 @@ export function FocusScreen({ active: a, goal, vault, onError, taskElapsed, nois
             {[0, 1, 2, 3].map((i) => <i key={i} className={i < a.cycle % 4 || (a.cycle > 0 && a.cycle % 4 === 0 && a.phase !== 'foco') ? 'is-done' : ''} />)}
           </span>
         )}
-        <button className={`fx-chip ${noise ? 'is-on' : ''}`} onClick={() => onNoise(!noise)} title="Ruído marrom para concentração">
-          {noise ? '🔊 som ambiente' : '🔈 som ambiente'}
-        </button>
+        <div className={`fx-sound ${noise ? 'is-on' : ''}`}>
+          {noise && (
+            <input
+              type="range" min={0} max={1} step={0.01} value={noiseVolume}
+              onChange={(e) => onNoiseVolume(Number(e.target.value))}
+              onKeyDown={(e) => e.key !== ' ' && e.stopPropagation()} // arrows adjust volume; space still pauses
+              aria-label="Volume do ruído marrom" title={`Volume: ${Math.round(noiseVolume * 100)}%`}
+              style={{ '--v': `${noiseVolume * 100}%` } as CSSProperties}
+              onPointerUp={(e) => e.currentTarget.blur()} // give space back to pause/resume
+            />
+          )}
+          <button className={`fx-chip ${noise ? 'is-on' : ''}`} onClick={() => onNoise(!noise)} title="Ruído marrom para concentração">
+            {noise ? '🔊 som ambiente' : '🔈 som ambiente'}
+          </button>
+        </div>
       </header>
 
       <main className="fx-center">
